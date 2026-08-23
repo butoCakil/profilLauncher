@@ -1,0 +1,36 @@
+# --- hasil build ---
+build/
+dist/
+installer_output/
+*.spec.bak
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# --- data pengguna ---
+# Sejak v1.0 data disimpan di %LOCALAPPDATA%\ProfileLauncher, tapi berkas
+# dari versi lama mungkin masih tertinggal di folder proyek.
+profiles.json
+appid_cache.json
+verified.json
+
+# --- binary pihak ketiga ---
+# Speedtest CLI tidak boleh didistribusikan ulang (EULA Ookla).
+speedtest.exe
+
+# --- berkas uji sementara ---
+icon_probe.py
+icon_probe_out/
+monitor_test.py
+
+# --- editor & OS ---
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+speedtest.md
