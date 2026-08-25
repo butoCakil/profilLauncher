@@ -2,7 +2,7 @@
 ; Kompilasi: & "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" installer.iss
 
 #define AppName "Profile Launcher"
-#define AppVersion "1.1.0"
+#define AppVersion "1.2.0"
 #define AppPublisher "Benny Surahman"
 #define AppExe "Launcher.exe"
 

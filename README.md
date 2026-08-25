@@ -3,7 +3,7 @@
 Aplikasi Windows untuk membuka sekumpulan aplikasi, file, folder, dan URL secara
 berurutan dalam satu klik, disertai widget monitoring sistem yang mengambang di desktop.
 
-**Versi:** 1.1.0
+**Versi:** 1.2.0
 **Status:** berfungsi penuh, sudah dipaketkan sebagai installer.
 **Platform uji:** Windows 11 (build 26200), Python 3.14.5, PySide6 6.11.2.
 
@@ -40,6 +40,7 @@ launcher/
 │   ├── monitors.py         # CPU, RAM, disk, baterai, jaringan, drive lepas
 │   ├── speedtest.py        # pembungkus binary Ookla
 │   ├── shortcut.py         # shortcut profil + toggle autostart
+│   ├── tracker.py          # pelacakan & penutupan jendela per profil
 │   └── verify.py           # verifikasi peluncuran + catatan hasil uji
 └── ui/
     ├── widget.py           # widget floating utama
@@ -92,7 +93,9 @@ Desktop, atau dari command line tanpa mengubah logika inti.
     "metrics": { "cpu": true, "ram": true, "net": true,
                  "battery": true, "disk": true, "removable": true },
     "locked": false,
+    "on_top": true,
     "view": "percent",
+    "orient": "horizontal",
     "opacity": 92,
     "pos": [640, 12]
   }
@@ -101,14 +104,16 @@ Desktop, atau dari command line tanpa mengubah logika inti.
 
 `name` adalah nama tampilan yang bisa diedit pengguna; kalau kosong, diturunkan dari
 target. `opacity` adalah alpha latar belakang dalam persen — **bukan** `setWindowOpacity`,
-karena itu akan membuat teks dan grafik ikut memudar.
+karena itu akan membuat teks dan grafik ikut memudar. `view` mengatur bentuk
+(persen/bar/grafik), `orient` mengatur arah (horizontal/vertikal); keduanya
+independen.
 
 ### Lima tipe item
 
 | Tipe | Dieksekusi dengan | Dukungan argumen | Catatan |
 |---|---|---|---|
 | `exe` | `subprocess.Popen` | ya | flag `console` menentukan jendela console |
-| `lnk` | `os.startfile` | dari shortcut | argumen bawaan .lnk ikut terpakai |
+| `lnk` | `os.startfile(arguments=…)` | ya, ditambahkan | argumen bawaan .lnk tetap terpakai |
 | `appid` | `explorer.exe shell:AppsFolder\<id>` | **tidak** | satu-satunya cara untuk aplikasi MSIX/Store |
 | `file` | `os.startfile` | tidak | dibuka dengan handler default |
 | `url` | `os.startfile` | tidak | dibuka dengan browser default |
@@ -134,6 +139,15 @@ divalidasi terhadap `appid_cache.json` sebelum dieksekusi.
 **Tipe `appid` tidak mendukung argumen, working directory, maupun mode administrator,**
 karena eksekusinya diserahkan ke shell. Kalau butuh argumen, harus pakai `exe` atau `lnk`.
 Editor menonaktifkan field-field itu secara otomatis untuk tipe `appid`.
+
+**Tipe `lnk` mendukung argumen, dan sifatnya menambah — bukan mengganti.**
+`os.startfile(path, arguments=...)` meneruskan argumen ke shortcut, dan argumen bawaan
+shortcut tetap dipakai. Terverifikasi dengan shortcut Google Gemini yang punya
+`--app-id` sendiri: menambahkan URL tetap membuka jendela Gemini, bukan Chrome biasa.
+
+Bug yang sempat ada: `run_item` memanggil `os.startfile(target)` tanpa meneruskan
+`args`, padahal editor mengizinkan field itu diisi untuk tipe `lnk`. Argumennya
+diabaikan diam-diam. Diperbaiki di v1.2.
 
 **Aplikasi GUI membocorkan stdout ke proses induk.** VS Code mencetak log internalnya
 ke console launcher. Solusinya `stdout`/`stderr` diarahkan ke `DEVNULL` untuk aplikasi GUI,
@@ -422,6 +436,57 @@ posisi harus disimpan lalu dipulihkan manual, diikuti `show()`.
 **Toggle autostart** membuat atau menghapus shortcut di folder Startup lewat
 `core/shortcut.py::set_autostart()`. Terverifikasi bekerja dari `.exe` beku —
 targetnya menunjuk `Launcher.exe`, bukan `pythonw.exe`.
+
+### 3.12 Menutup profil (v1.2)
+
+**Yang dicatat adalah handle jendela, bukan PID.** Ini keputusan desain yang penting.
+Kalau yang dicatat PID, membuka folder lewat profil akan mencatat `explorer.exe`, dan
+menutupnya berarti menutup **semua** jendela Explorer termasuk yang dibuka manual.
+Hal yang sama berlaku untuk Chrome: jendela kedua berbagi proses dengan yang pertama.
+
+Terverifikasi: membuka Chrome manual, lalu membuka Chrome lagi lewat profil dengan
+`--new-window`, lalu menutup profil — hanya jendela dari profil yang tertutup.
+
+`core/tracker.py` mengambil daftar jendela sebelum profil dijalankan, menunggu
+4 detik setelahnya agar aplikasi lambat sempat muncul, lalu mencatat selisihnya
+sebagai milik profil tersebut. Jendela milik proses aplikasi sendiri dikecualikan
+lewat perbandingan dengan `os.getpid()`.
+
+**Penutupan memakai `WM_CLOSE`, bukan terminasi paksa.** Itu setara mengklik tombol X:
+dialog "simpan perubahan?" tetap muncul dan pengguna bisa menjawabnya. Penutupan
+dilakukan satu per satu dengan menunggu tiap jendela benar-benar hilang (batas 30
+detik), sehingga dialog tidak menumpuk. Jendela yang batal ditutup dilaporkan sebagai
+tersisa, bukan dipaksa.
+
+**Catatan hanya bertahan selama widget berjalan.** Handle jendela tidak bermakna
+setelah proses mati, jadi tidak disimpan ke disk. Konsekuensinya: profil yang
+dijalankan sebelum widget di-restart tidak bisa ditutup lewat menu. Submenu
+"Tutup profil" hanya muncul kalau ada jendela yang masih hidup.
+
+### 3.13 Orientasi vertikal (v1.2)
+
+Orientasi dipisah dari varian tampilan — menu "Orientasi" dan "Tampilan" berdiri
+sendiri, sehingga enam kombinasi tersedia tanpa membuat satu menu berisi enam entri
+yang membingungkan.
+
+Tata letak vertikal memakai `QGridLayout` di dalam `QVBoxLayout`: label di kolom kiri,
+nilai rata kanan di kolom kanan yang diregangkan, dan bar atau grafik menempati baris
+tersendiri membentang dua kolom. Untuk jaringan, unduh dan unggah jadi dua baris
+terpisah.
+
+**Bug yang muncul dan penyebabnya patut diingat:** label lama tidak terhapus saat
+berganti orientasi, sehingga teks bertumpuk. Penyebabnya `_clear_layout` yang hanya
+menelusuri satu tingkat — pada layout bersarang, `item.widget()` mengembalikan `None`
+untuk item yang berupa layout, jadi widget di dalamnya luput. Mode horizontal tidak
+punya layout bersarang, makanya bug ini tidak pernah muncul sebelumnya. Diselesaikan
+dengan `_purge()` yang rekursif.
+
+**Garis pemisah memakai `QFrame` dengan `HLine`, bukan label berisi karakter `─`.**
+Karakter selalu berukuran tetap dan tidak bisa meregang mengikuti lebar widget.
+
+Tinggi widget di mode vertikal + grafik dengan enam metrik mencapai sekitar 800 piksel.
+Ini dibiarkan apa adanya: pengguna mengaturnya dengan mematikan metrik yang tidak
+diperlukan, dan dengan tiga metrik tingginya sudah sangat wajar.
 
 ---
 

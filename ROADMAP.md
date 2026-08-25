@@ -131,6 +131,55 @@ Urutan kalau dikerjakan: putuskan nasib speedtest → paket MSIX + StartupTask �
 
 ---
 
+## ✅ v1.2.0 — Tutup profil & dokumentasi argumen — Selesai
+
+**Tombol tutup profil.** Submenu di `☰` untuk menutup semua jendela yang dibuka
+sebuah profil. Memakai `WM_CLOSE` sehingga dialog "simpan perubahan?" tetap muncul,
+dan dilakukan satu per satu dengan menunggu tiap jendela benar-benar tertutup.
+
+Yang dicatat adalah handle jendela, bukan PID — sehingga menutup profil yang membuka
+Chrome tidak ikut menutup jendela Chrome yang dibuka manual. Terverifikasi.
+
+Batasan: catatan hanya bertahan selama widget berjalan, karena handle jendela tidak
+bermakna setelah proses mati.
+
+**Dokumentasi argumen** (`ARGUMEN.md`) berisi contoh untuk PowerShell, Windows
+Terminal, VS Code termasuk Remote-SSH, Chrome, Firefox, Git Bash, dan XAMPP.
+
+**Mode orientasi vertikal.** Menu "Orientasi" terpisah dari "Tampilan", sehingga
+enam kombinasi tersedia. Tata letak vertikal: label kiri, nilai kanan, bar atau
+grafik di baris tersendiri.
+
+**Perbaikan bug:** tipe `lnk` mengabaikan argumen. `run_item` memanggil
+`os.startfile(target)` tanpa meneruskan `args`, padahal editor mengizinkan field itu
+diisi. Sekarang argumen diteruskan, dan terbukti bersifat menambah — argumen bawaan
+shortcut tetap bekerja.
+
+**Perbaikan bug:** `_clear_layout` hanya menelusuri satu tingkat, sehingga widget di
+dalam layout bersarang tidak terhapus saat berganti orientasi dan teksnya bertumpuk.
+Diselesaikan dengan penelusuran rekursif.
+
+---
+
+## ❌ Ditolak — Battery charge threshold
+
+Diusulkan sebagai toggle di widget. **Tidak dikerjakan.**
+
+Tidak ada API Windows standar; fiturnya ada di firmware dan berbeda tiap vendor.
+Pada ThinkPad X1 (20KKS42D00) yang diuji, namespace `root\WMI` memang mendaftarkan
+18 kelas Lenovo termasuk `Lenovo_BiosSetting` dan `Lenovo_SetBiosSetting`, tapi
+**semuanya mengembalikan nol instance bahkan dengan hak administrator** — kelasnya
+terdaftar namun tidak diimplementasikan firmware.
+
+Jalur yang tersisa hanya menulis langsung ke ACPI lewat driver pihak ketiga. Terlalu
+berisiko untuk aplikasi yang dibagikan: salah tulis pada pengaturan firmware
+konsekuensinya jauh lebih serius daripada salah membuka aplikasi, dan fiturnya hanya
+akan bekerja di sebagian merek sambil gagal diam-diam di merek lain.
+
+Lenovo Vantage sudah menyediakan pengaturan ini dengan aman untuk pemakaian pribadi.
+
+---
+
 ## ⚪ Ide Lain (tidak terjadwal)
 
 Dicatat supaya tidak hilang, bukan untuk dikerjakan sekarang:

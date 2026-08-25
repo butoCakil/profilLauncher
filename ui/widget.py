@@ -5,9 +5,11 @@ from collections import deque
 from PySide6.QtCore import QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QAction, QActionGroup, QFont, QFontMetrics, QPainter
 from PySide6.QtWidgets import (
-    QHBoxLayout, QLabel, QMenu, QMessageBox, QStyle, QStyleOption, QWidget,
+    QFrame, QGridLayout, QHBoxLayout, QLabel, QMenu, QMessageBox, QStyle,
+    QStyleOption, QVBoxLayout, QWidget,
 )
 
+from core import tracker
 from core.config import load_config, save_config
 from core.monitors import Monitors, fmt_rate
 from core.runner import run_profile
@@ -21,6 +23,7 @@ FAST_MS = 1000          # CPU, RAM, jaringan, baterai
 SLOW_MS = 5000          # drive (I/O lebih mahal, tidak perlu sesering itu)
 HISTORY = 60            # titik riwayat untuk grafik (~60 detik)
 
+METRIC_ORDER = ("cpu", "ram", "net", "battery", "disk", "removable")
 METRIC_LABELS = {
     "cpu": "CPU", "ram": "RAM", "net": "Jaringan",
     "battery": "Baterai", "disk": "Disk sistem", "removable": "Drive lepas",
@@ -34,6 +37,7 @@ DEFAULT_METRICS = {
     "battery": True, "disk": True, "removable": True,
 }
 VIEW_LABELS = {"percent": "Persen", "bar": "Bar", "graph": "Grafik"}
+ORIENT_LABELS = {"horizontal": "Horizontal", "vertical": "Vertikal"}
 OPACITY_LEVELS = [100, 90, 75, 60, 40, 20]
 DEFAULT_OPACITY = 92
 
@@ -73,16 +77,52 @@ class ProfileRunner(QObject):
     done = Signal(str)
 
     def start(self, profile: dict) -> None:
+        nama = profile.get("name", "?")
+
         def work():
+            sebelum = tracker.snapshot()
             results = run_profile(profile)
             failed = sum(1 for r in results if not r["ok"])
+
+            # catat jendela baru agar bisa ditutup lewat menu nanti
+            tracker.capture(nama, sebelum)
+
             if failed:
-                msg = f"{profile['name']}: {failed} dari {len(results)} gagal"
+                msg = f"{nama}: {failed} dari {len(results)} gagal"
             else:
-                msg = f"{profile['name']}: {len(results)} item dibuka"
+                msg = f"{nama}: {len(results)} item dibuka"
             self.done.emit(msg)
 
         threading.Thread(target=work, daemon=True).start()
+
+
+class ProfileCloser(QObject):
+    """Menutup jendela profil di thread terpisah — menunggu tiap jendela bisa lama."""
+    progress = Signal(str)
+    done = Signal(str)
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.busy = False
+
+    def start(self, profile_name: str) -> bool:
+        if self.busy:
+            return False
+        self.busy = True
+
+        def work():
+            tertutup, gagal = tracker.close_profile(
+                profile_name, on_event=lambda judul: self.progress.emit(judul)
+            )
+            self.busy = False
+            if gagal:
+                msg = f"{profile_name}: {tertutup} ditutup, {len(gagal)} tersisa"
+            else:
+                msg = f"{profile_name}: {tertutup} jendela ditutup"
+            self.done.emit(msg)
+
+        threading.Thread(target=work, daemon=True).start()
+        return True
 
 
 class SpeedtestRunner(QObject):
@@ -122,6 +162,9 @@ class FloatingWidget(QWidget):
         self.view = wcfg.get("view", "percent")
         if self.view not in VIEW_LABELS:
             self.view = "percent"
+        self.orient = wcfg.get("orient", "horizontal")
+        if self.orient not in ORIENT_LABELS:
+            self.orient = "horizontal"
         try:
             self.opacity = int(wcfg.get("opacity", DEFAULT_OPACITY))
         except (TypeError, ValueError):
@@ -145,6 +188,12 @@ class FloatingWidget(QWidget):
 
         self.runner = ProfileRunner()
         self.runner.done.connect(self._show_status)
+
+        self.closer = ProfileCloser()
+        self.closer.progress.connect(
+            lambda judul: self._show_status(f"menutup: {judul[:40]}…", seconds=999)
+        )
+        self.closer.done.connect(lambda msg: self._show_status(msg, seconds=8))
 
         self.speedtester = SpeedtestRunner()
         self.speedtester.done.connect(self._on_speedtest_done)
@@ -183,43 +232,87 @@ class FloatingWidget(QWidget):
             return "bar" if key in BAR_CAPABLE else "text"
         return "text"
 
-    def _build(self) -> None:
+    def _purge(self, layout) -> None:
+        """Kosongkan layout secara rekursif.
+
+        Item yang berupa layout bersarang mengembalikan None dari item.widget(),
+        sehingga widget di dalamnya luput kalau tidak ditelusuri — gejalanya label
+        lama tetap tampil dan bertumpuk dengan yang baru.
+        """
+        while layout.count():
+            item = layout.takeAt(0)
+            w = item.widget()
+            if w is not None:
+                # simpan ke variabel lokal: setParent(None) memindahkan kepemilikan
+                # ke Python, dan tanpa referensi ini objeknya langsung dibuang GC
+                w.setParent(None)
+                w.deleteLater()
+                continue
+            anak = item.layout()
+            if anak is not None:
+                self._purge(anak)
+                anak.deleteLater()
+
+    def _clear_layout(self) -> None:
         old = self.layout()
-        if old is not None:
-            while old.count():
-                item = old.takeAt(0)
-                w = item.widget()
-                if w is not None:
-                    # simpan ke variabel lokal: setParent(None) memindahkan kepemilikan
-                    # ke Python, dan tanpa referensi ini objeknya langsung dibuang GC
-                    w.setParent(None)
-                    w.deleteLater()
-            # deleteLater() tidak melepas layout sampai event loop berputar;
-            # memindahkannya ke widget sementara melepasnya seketika
-            QWidget().setLayout(old)
+        if old is None:
+            return
+        self._purge(old)
+        # deleteLater() tidak melepas layout sampai event loop berputar;
+        # memindahkannya ke widget sementara melepasnya seketika
+        QWidget().setLayout(old)
 
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(10, 5, 10, 5)
-        lay.setSpacing(8)
+    def _mono(self) -> QFont:
+        f = QFont("Consolas")
+        f.setStyleHint(QFont.Monospace)
+        f.setPointSize(9)
+        return f
 
-        mono = QFont("Consolas")
-        mono.setStyleHint(QFont.Monospace)
-        mono.setPointSize(9)
-
+    def _make_buttons(self) -> None:
         self.btn_profile = QLabel("☰")
         self.btn_profile.setObjectName("btn")
         self.btn_profile.setCursor(Qt.PointingHandCursor)
         self.btn_profile.setToolTip("Daftar profil")
-        lay.addWidget(self.btn_profile)
 
+        self.btn_close = QLabel("✕")
+        self.btn_close.setObjectName("btn")
+        self.btn_close.setCursor(Qt.PointingHandCursor)
+        self.btn_close.setToolTip("Tutup")
+
+    def _make_status(self) -> None:
+        self.status = QLabel("")
+        self.status.setObjectName("warn")
+        self.status.setFont(self._mono())
+
+    def _build(self) -> None:
+        self._clear_layout()
         self.values = {}
         self.bars = {}
         self.sparks = {}
         self.net_down = None
         self.net_up = None
 
+        self._make_buttons()
+        self._make_status()
+
+        if self.orient == "vertical":
+            self._build_vertical()
+        else:
+            self._build_horizontal()
+
+        self._apply_speed_tooltip()
+        self.adjustSize()
+
+    def _build_horizontal(self) -> None:
+        mono = self._mono()
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(10, 5, 10, 5)
+        lay.setSpacing(8)
+
+        lay.addWidget(self.btn_profile)
+
         first = True
-        for key in ("cpu", "ram", "net", "battery", "disk", "removable"):
+        for key in METRIC_ORDER:
             if not self.metrics.get(key):
                 continue
             if not first:
@@ -247,45 +340,107 @@ class FloatingWidget(QWidget):
                 # dua label terpisah dengan panah berwarna sama seperti grafik,
                 # masing-masing lebar tetap supaya widget tidak bergoyang
                 lebar = QFontMetrics(mono).horizontalAdvance("↓ 999.9 KB/s")
-                for arah, warna in (("down", DOWN_HEX), ("up", UP_HEX)):
+                for arah in ("down", "up"):
                     lbl = QLabel("—")
                     lbl.setFont(mono)
                     lbl.setFixedWidth(lebar)
                     lbl.setAlignment(Qt.AlignLeft | Qt.AlignVCenter)
                     lay.addWidget(lbl)
-                    if arah == "down":
-                        self.net_down = lbl
-                    else:
-                        self.net_up = lbl
+                    setattr(self, f"net_{arah}", lbl)
                 continue
 
             val = QLabel("—")
             val.setFont(mono)
             if key in BAR_CAPABLE:
                 # lebar tetap: cegah pergeseran saat 4% -> 12% -> 100%
-                val.setFixedWidth(
-                    val.fontMetrics().horizontalAdvance("100%⚡")
-                )
+                val.setFixedWidth(val.fontMetrics().horizontalAdvance("100%⚡"))
                 val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
             lay.addWidget(val)
             self.values[key] = val
 
-        self._apply_speed_tooltip()
-
-        self.status = QLabel("")
-        self.status.setObjectName("warn")
-        self.status.setFont(mono)
         lay.addWidget(self.status)
-
         lay.addStretch(1)
-
-        self.btn_close = QLabel("✕")
-        self.btn_close.setObjectName("btn")
-        self.btn_close.setCursor(Qt.PointingHandCursor)
-        self.btn_close.setToolTip("Tutup")
         lay.addWidget(self.btn_close)
 
-        self.adjustSize()
+    def _build_vertical(self) -> None:
+        """Tiap metrik satu baris: label kiri, nilai kanan.
+        Bar atau grafik diletakkan di baris tersendiri di bawahnya."""
+        mono = self._mono()
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 6, 10, 6)
+        outer.setSpacing(4)
+
+        # baris tombol di atas
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.addWidget(self.btn_profile)
+        head.addStretch(1)
+        head.addWidget(self.btn_close)
+        outer.addLayout(head)
+
+        grid = QGridLayout()
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setHorizontalSpacing(10)
+        grid.setVerticalSpacing(3)
+        grid.setColumnStretch(1, 1)          # kolom nilai mengisi sisa lebar
+
+        lebar_net = QFontMetrics(mono).horizontalAdvance("↓ 999.9 KB/s")
+        baris = 0
+        first = True
+
+        for key in METRIC_ORDER:
+            if not self.metrics.get(key):
+                continue
+
+            if not first:
+                # QFrame, bukan label berisi karakter: hanya ini yang bisa meregang
+                garis = QFrame()
+                garis.setFrameShape(QFrame.HLine)
+                garis.setFixedHeight(1)
+                garis.setStyleSheet("background: rgba(255,255,255,38); border: none;")
+                grid.addWidget(garis, baris, 0, 1, 2)
+                baris += 1
+            first = False
+
+            name = QLabel(SHORT_LABELS[key])
+            name.setObjectName("key")
+            name.setFont(mono)
+            grid.addWidget(name, baris, 0, Qt.AlignLeft | Qt.AlignVCenter)
+
+            if key == "net":
+                # unduh dan unggah jadi dua baris terpisah
+                for arah in ("down", "up"):
+                    lbl = QLabel("—")
+                    lbl.setFont(mono)
+                    lbl.setMinimumWidth(lebar_net)
+                    lbl.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                    grid.addWidget(lbl, baris, 1, Qt.AlignRight | Qt.AlignVCenter)
+                    setattr(self, f"net_{arah}", lbl)
+                    baris += 1
+            else:
+                val = QLabel("—")
+                val.setFont(mono)
+                val.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                grid.addWidget(val, baris, 1, Qt.AlignRight | Qt.AlignVCenter)
+                self.values[key] = val
+                baris += 1
+
+            visual = self._visual_for(key)
+            if visual == "bar":
+                bar = PercentBar(width=140, invert=key in INVERTED)
+                grid.addWidget(bar, baris, 0, 1, 2)
+                self.bars[key] = bar
+                baris += 1
+            elif visual == "graph":
+                spark = Sparkline(width=140, height=22)
+                grid.addWidget(spark, baris, 0, 1, 2)
+                self.sparks[key] = spark
+                baris += 1
+
+        outer.addLayout(grid)
+
+        self.status.setWordWrap(True)
+        outer.addWidget(self.status)
 
     def _restore_position(self, wcfg: dict) -> None:
         pos = wcfg.get("pos")
@@ -456,6 +611,16 @@ class FloatingWidget(QWidget):
 
         menu.addSeparator()
 
+        orient_menu = menu.addMenu("Orientasi")
+        orient_group = QActionGroup(orient_menu)
+        orient_group.setExclusive(True)
+        for mode, label in ORIENT_LABELS.items():
+            act = QAction(label, orient_menu, checkable=True)
+            act.setChecked(self.orient == mode)
+            act.triggered.connect(lambda checked, m=mode: self._set_orient(m))
+            orient_group.addAction(act)
+            orient_menu.addAction(act)
+
         view_menu = menu.addMenu("Tampilan")
         view_group = QActionGroup(view_menu)
         view_group.setExclusive(True)
@@ -492,9 +657,7 @@ class FloatingWidget(QWidget):
 
         if self.speed_result is not None and self.speed_result.ok and self.speed_result.url:
             open_act = QAction("Buka hasil speedtest terakhir", menu)
-            open_act.triggered.connect(
-                lambda: webbrowser.open(self.speed_result.url)
-            )
+            open_act.triggered.connect(lambda: webbrowser.open(self.speed_result.url))
             menu.addAction(open_act)
 
         menu.addSeparator()
@@ -544,7 +707,22 @@ class FloatingWidget(QWidget):
                 act.triggered.connect(lambda checked=False, prof=p: self.runner.start(prof))
                 menu.addAction(act)
 
+        # hanya profil yang jendelanya masih hidup dalam sesi ini yang bisa ditutup
+        aktif = tracker.tracked_profiles()
+        if aktif:
+            menu.addSeparator()
+            tutup = menu.addMenu("Tutup profil")
+            tutup.setEnabled(not self.closer.busy)
+            for nama, jumlah in aktif:
+                act = QAction(f"{nama}  ({jumlah} jendela)", tutup)
+                act.triggered.connect(lambda checked=False, n=nama: self._close_profile(n))
+                tutup.addAction(act)
+
         menu.exec(self.mapToGlobal(self.btn_profile.geometry().bottomLeft()))
+
+    def _close_profile(self, nama: str) -> None:
+        if not self.closer.start(nama):
+            self._show_status("sedang menutup profil lain…")
 
     def _rebuild(self) -> None:
         self._build()
@@ -558,6 +736,11 @@ class FloatingWidget(QWidget):
 
     def _set_view(self, mode: str) -> None:
         self.view = mode
+        self._save_widget_cfg()
+        self._rebuild()
+
+    def _set_orient(self, mode: str) -> None:
+        self.orient = mode
         self._save_widget_cfg()
         self._rebuild()
 
@@ -601,6 +784,7 @@ class FloatingWidget(QWidget):
             "locked": self.locked,
             "on_top": self.on_top,
             "view": self.view,
+            "orient": self.orient,
             "opacity": self.opacity,
             "pos": [self.x(), self.y()],
         }

@@ -73,7 +73,11 @@ def run_item(item: dict, known_appids: set[str] | None = None) -> tuple[bool, st
         elif itype in ("file", "lnk"):
             if not Path(target).exists():
                 return False, f"tidak ditemukan: {target}"
-            os.startfile(target)
+            # shortcut mendukung argumen dan folder kerja; file dokumen tidak
+            if itype == "lnk" and (args or cwd):
+                os.startfile(target, arguments=args, cwd=cwd or None)
+            else:
+                os.startfile(target)
 
         elif itype == "appid":
             if args:
