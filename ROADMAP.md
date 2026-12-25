@@ -161,22 +161,72 @@ Diselesaikan dengan penelusuran rekursif.
 
 ---
 
+## ✅ v1.3.0 — Laci clipboard & rombak UI — Selesai
+
+**Laci clipboard.** Menyimpan data yang sering disalin di bawah judul yang terlihat,
+nilainya tersembunyi. Klik judul menyalin; tombol "Lihat" muncul saat kursor di atas
+baris. Entri yang sering dipakai naik sendiri ke atas, diurutkan dari hitungan
+pemakaian; urutan manual jadi penentu kedua.
+
+Nilainya dienkripsi DPAPI, terikat akun Windows, tanpa master password. Salinan tidak
+masuk riwayat clipboard (Win+V) dan dibersihkan 30 detik kemudian — tetapi hanya kalau
+isinya masih sama, supaya salinan pengguna sendiri tidak ikut terhapus.
+
+**PIN opsional yang mengunci tampilan, bukan data.** PBKDF2-HMAC-SHA256, 200 ribu
+putaran. Disengaja tidak dijadikan bagian dari kunci enkripsi: PIN yang lupa tidak
+berarti data hilang, cukup hapus bagian `"lock"` di `secrets.json`.
+
+**Rombak UI: rel tab menggantikan tombol `☰` dan `🔑`.** Dua tab di tepi kanan widget
+— Profil dan Clipboard — dengan laci geser setinggi widget. Di orientasi horizontal
+tab menyatu ke dalam bilah dan laci jatuh ke bawah atau naik ke atas tergantung ruang
+layar, selebar 75% bilah dan ditengahkan, tingginya mengikuti isi dalam batas tertentu.
+
+Pemilihan laci berada di dalam panel sebagai deretan keping berwarna, bukan
+`QTabWidget` — pane bawaannya putih dan tidak bisa diserasikan dengan tema gelap.
+
+**Tombol ＋ dan ⚙** di kepala panel membuka editor yang sesuai; untuk Clipboard,
+editor dibuka tepat pada laci yang sedang dilihat.
+
+**Perbaikan bug: salin clipboard diam-diam tidak bekerja.** `argtypes` tidak diset
+pada panggilan Win32, sehingga handle 64-bit terpotong jadi 32-bit. Tidak terdeteksi
+karena `ctypes.ArgumentError` bukan turunan `OSError` dan tertelan `except OSError`.
+Hasil salin kini diverifikasi dengan membaca ulang clipboard.
+
+**Perbaikan bug: latar panel tidak tergambar** karena `QWidget` polos tidak menggambar
+`background` dari stylesheet tanpa `paintEvent`. **Transparansi tidak mengikuti
+widget** sampai `unpolish`/`polish` dipanggil setelah `setStyleSheet`. **Rel
+tertinggal mengambang di atas aplikasi lain** karena dibuat tanpa induk dan dengan
+`WindowStaysOnTopHint` permanen.
+
+---
+
 ## ❌ Ditolak — Battery charge threshold
 
 Diusulkan sebagai toggle di widget. **Tidak dikerjakan.**
 
 Tidak ada API Windows standar; fiturnya ada di firmware dan berbeda tiap vendor.
-Pada ThinkPad X1 (20KKS42D00) yang diuji, namespace `root\WMI` memang mendaftarkan
-18 kelas Lenovo termasuk `Lenovo_BiosSetting` dan `Lenovo_SetBiosSetting`, tapi
-**semuanya mengembalikan nol instance bahkan dengan hak administrator** — kelasnya
-terdaftar namun tidak diimplementasikan firmware.
 
-Jalur yang tersisa hanya menulis langsung ke ACPI lewat driver pihak ketiga. Terlalu
-berisiko untuk aplikasi yang dibagikan: salah tulis pada pengaturan firmware
-konsekuensinya jauh lebih serius daripada salah membuka aplikasi, dan fiturnya hanya
-akan bekerja di sebagian merek sambil gagal diam-diam di merek lain.
+**Investigasi pada ThinkPad X1 (20KKS42D00):**
 
-Lenovo Vantage sudah menyediakan pengaturan ini dengan aman untuk pemakaian pribadi.
+Perangkat kerasnya jelas mendukung — Lenovo Vantage bisa mengaturnya (diuji pada
+85%/90%). Tapi tidak ada jalur yang bisa diakses dari luar:
+
+| Yang dicoba | Hasil |
+|---|---|
+| `Lenovo_BiosSetting` di `root\WMI` | kelas terdaftar, **nol instance** bahkan dengan admin |
+| Namespace WMI khusus Lenovo | tidak ada; hanya `root\WMI` |
+| Kelas WMI baterai | semuanya standar Microsoft, bukan Lenovo |
+| CLI di folder VantageService | tidak ada; semua `.exe` adalah addin host ~47 KB |
+| Nilai ambang di registry | tidak tersimpan di `HKLM:\SOFTWARE\Lenovo` |
+
+Kesimpulan: Vantage membaca dan menulis langsung ke **embedded controller** lewat
+driver privatnya. Meniru caranya berarti membalikkan protokol tak terdokumentasi
+untuk menulis ke firmware — dan nilai yang salah di sana tidak bisa dibatalkan
+dengan menutup aplikasi.
+
+Terlalu berisiko untuk aplikasi yang dibagikan, dan hanya akan bekerja di sebagian
+merek sambil gagal diam-diam di merek lain. Lenovo Vantage sudah menyediakannya
+dengan aman untuk pemakaian pribadi.
 
 ---
 

@@ -3,7 +3,7 @@
 Aplikasi Windows untuk membuka sekumpulan aplikasi, file, folder, dan URL secara
 berurutan dalam satu klik, disertai widget monitoring sistem yang mengambang di desktop.
 
-**Versi:** 1.2.0
+**Versi:** 1.3.0
 **Status:** berfungsi penuh, sudah dipaketkan sebagai installer.
 **Platform uji:** Windows 11 (build 26200), Python 3.14.5, PySide6 6.11.2.
 
@@ -35,6 +35,8 @@ launcher/
 ├── core/
 │   ├── paths.py            # program_dir() vs data_dir() + migrasi
 │   ├── config.py           # baca/tulis profiles.json (atomic write)
+│   ├── secrets.py          # laci clipboard: enkripsi DPAPI + kunci tampilan
+│   ├── clipboard.py        # salin tanpa jejak di riwayat clipboard Windows
 │   ├── runner.py           # eksekusi item profil
 │   ├── scanner.py          # pindai aplikasi terpasang
 │   ├── monitors.py         # CPU, RAM, disk, baterai, jaringan, drive lepas
@@ -44,7 +46,9 @@ launcher/
 │   └── verify.py           # verifikasi peluncuran + catatan hasil uji
 └── ui/
     ├── widget.py           # widget floating utama
+    ├── panel.py            # rel tab + laci geser (Profil dan Clipboard)
     ├── editor.py           # editor profil + picker aplikasi
+    ├── secrets_editor.py   # editor laci clipboard
     ├── gauges.py           # komponen bar dan sparkline
     └── icons.py            # ikon via IShellItemImageFactory + cache
 ```
@@ -55,6 +59,7 @@ launcher/
 ProfileLauncher/
 ├── profiles.json           # profil + pengaturan widget
 ├── appid_cache.json        # cache AppID hasil scan, untuk validasi
+├── secrets.json            # laci clipboard; nilainya terenkripsi DPAPI
 └── verified.json           # hasil uji peluncuran, diindeks per target
 ```
 
@@ -487,6 +492,77 @@ Karakter selalu berukuran tetap dan tidak bisa meregang mengikuti lebar widget.
 Tinggi widget di mode vertikal + grafik dengan enam metrik mencapai sekitar 800 piksel.
 Ini dibiarkan apa adanya: pengguna mengaturnya dengan mematikan metrik yang tidak
 diperlukan, dan dengan tiga metrik tingginya sudah sangat wajar.
+
+### 3.14 Laci clipboard (v1.3)
+
+Menyimpan data yang sering disalin — username, token, nomor, kredensial SSH — di
+bawah judul yang terlihat, sementara nilainya tetap tersembunyi. Menggantikan
+kebiasaan memakai Sticky Notes, yang memajang isinya di layar dan menuntut blok lalu
+salin.
+
+**Enkripsi memakai DPAPI** (`CryptProtectData` / `CryptUnprotectData` lewat `ctypes`),
+terikat ke akun Windows. Tanpa master password: nilainya terbuka otomatis selama
+pengguna masuk sebagai dirinya, dan tidak terbaca di akun atau mesin lain.
+
+**PIN mengunci tampilan, bukan data.** Disimpan sebagai PBKDF2-HMAC-SHA256, 200 ribu
+putaran, salt acak 16 byte, dibandingkan dengan `hmac.compare_digest`; biayanya
+terukur ~0,09 detik per percobaan. Gunanya menahan orang yang menemukan laptop sedang
+menyala, bukan menahan serangan teknis — siapa pun yang bisa membaca `secrets.json`
+dan menjalankan Python di akun yang sama tetap bisa membukanya. Konsekuensinya PIN
+yang lupa tidak berbahaya: hapus bagian `"lock"` di `secrets.json`, datanya utuh.
+
+**Salinan tidak masuk riwayat clipboard.** Tiga format Windows didaftarkan dengan
+nilai DWORD 0: `ExcludeClipboardContentFromMonitorProcessing`,
+`CanIncludeInClipboardHistory`, `CanUploadToCloudClipboard`. Clipboard juga
+dibersihkan 30 detik setelah disalin, tetapi hanya kalau isinya masih sama — supaya
+salinan pengguna sendiri tidak ikut terhapus.
+
+**Bug yang paling mahal: `argtypes` wajib diset pada setiap panggilan Win32.** Salin
+diam-diam tidak melakukan apa pun. Tanpa `argtypes`, `ctypes` mengirim handle
+`HGLOBAL` 64-bit sebagai int 32-bit; handle terpotong dan `SetClipboardData` menerima
+sampah. Diperparah oleh `except OSError` yang tidak menangkap apa pun, karena
+`ctypes.ArgumentError` bukan turunan `OSError` — kegagalannya lolos tanpa suara.
+Sekarang setiap panggilan punya tanda tangan lengkap, pengecualiannya ditangkap
+secara luas, dan hasilnya diverifikasi dengan membaca ulang clipboard: tidak ada
+laporan berhasil tanpa bukti.
+
+### 3.15 Rel tab dan laci geser (v1.3)
+
+Tombol `☰` dan `🔑` di pojok widget diganti rel tab di tepi kanan — dua tab, Profil
+dan Clipboard. Di orientasi horizontal rel ditiadakan dan kedua tab menjadi anggota
+bilah itu sendiri, dengan laci jatuh ke bawah (atau naik ke atas kalau bawah layar
+mepet), selebar 75% bilah dan ditengahkan.
+
+**Latar jendela mengambang tidak muncul tanpa `paintEvent`.** `QWidget` polos tidak
+menggambar `background` dari stylesheet. Gejalanya menipu: teks dan tombol tampil
+normal melayang di atas wallpaper, seolah panelnya transparan karena disengaja.
+Pelajaran yang sama sudah pernah didapat untuk widget utama, lalu terulang pada panel.
+
+**`setStyleSheet` tidak berlaku pada widget yang sudah dipoles.** Transparansi panel
+tidak pernah mengikuti pengaturan widget sampai `style().unpolish()` lalu `polish()`
+dipanggil setelahnya.
+
+**Jendela `Qt.Tool` harus berinduk dan mewarisi flag "selalu di atas".** Rel yang
+dibuat tanpa induk menjadi jendela lepas dengan `WindowStaysOnTopHint` permanen, dan
+tertinggal mengambang di atas aplikasi lain saat widget sendiri sudah turun.
+
+**Animasi laci: yang dianimasikan geometri jendela, bukan posisinya.** Seluruh isi
+tinggal di wadah berukuran tetap yang ditambatkan ke sisi luar — sisi yang bergerak —
+lalu jendelanya melebar dari 1 piksel sampai penuh dan memotong wadah itu. Hasilnya
+isi tampak ditarik keluar dari balik widget alih-alih ikut melar-mengkerut. Menutup
+memakai jalur yang sama dengan `InCubic` dan durasi lebih pendek. Rel ikut maju
+sejauh lebar laci, seperti gagang yang menempel di mukanya.
+
+**Pesan ditempatkan di dalam laci, bukan di bilah widget.** Di orientasi horizontal,
+teks status di dalam bilah mengganggu dan menggeser tata letaknya. Tempelan kecil di
+dasar laci diletakkan di luar layout sebagai anak wadah, sehingga daftar entri tidak
+bergeser sedikit pun saat pesan muncul atau hilang. Satu pengecualian: "laci dikunci"
+tetap tampil di bilah, karena pesan itu muncul justru saat lacinya ditutup.
+
+**Sudut membulat menyisakan celah di sambungan.** Sudut `#root` di sisi yang ditempeli
+rel disikukan; lengkungannya sudah ditanggung tab. Gaya hanya dipasang ulang saat sisi
+rel benar-benar berubah, karena `setStyleSheet` memicu resize dan resize memanggil
+penataan rel — memanggilnya tanpa syarat akan berputar tanpa henti.
 
 ---
 

@@ -17,6 +17,7 @@ venv/
 profiles.json
 appid_cache.json
 verified.json
+secrets.json
 
 # --- binary pihak ketiga ---
 # Speedtest CLI tidak boleh didistribusikan ulang (EULA Ookla).

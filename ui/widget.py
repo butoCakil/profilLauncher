@@ -9,7 +9,7 @@ from PySide6.QtWidgets import (
     QStyleOption, QVBoxLayout, QWidget,
 )
 
-from core import tracker
+from core import secrets, tracker
 from core.config import load_config, save_config
 from core.monitors import Monitors, fmt_rate
 from core.runner import run_profile
@@ -17,11 +17,20 @@ from core.shortcut import is_autostart_enabled, set_autostart
 from core.speedtest import DOWNLOAD_URL, SpeedResult, is_available, run_speedtest
 from ui.editor import ProfileEditor
 from ui.gauges import COLOR_DOWN, COLOR_UP, PercentBar, Sparkline, level_color
-from ui.icons import icon_for
+from ui.panel import (
+    H_MAX_BILAH, H_MIN_BILAH, LEBAR_BILAH, LEBAR_BILAH_MAX, LEBAR_BILAH_MIN,
+    MIN_TINGGI, TAB_COLORS, TAB_W_H, ProfilePanel, SecretsPanel, TabButton,
+    TabRail,
+)
+from ui.secrets_editor import SecretsEditor
 
 FAST_MS = 1000          # CPU, RAM, jaringan, baterai
 SLOW_MS = 5000          # drive (I/O lebih mahal, tidak perlu sesering itu)
 HISTORY = 60            # titik riwayat untuk grafik (~60 detik)
+CLIPBOARD_CLEAR_MS = 30000      # clipboard dibersihkan 30 detik setelah menyalin
+AUTOCLOSE_LEVELS = (0, 5, 10, 15, 30, 60)   # 0 = panel tidak menutup sendiri
+DEFAULT_AUTOCLOSE = 15
+TAB_NAMA = ("Profil", "Clipboard")
 
 METRIC_ORDER = ("cpu", "ram", "net", "battery", "disk", "removable")
 METRIC_LABELS = {
@@ -52,16 +61,25 @@ DOWN_HEX = COLOR_DOWN.name()
 UP_HEX = COLOR_UP.name()
 
 
-def build_style(opacity_pct: int) -> str:
-    """Alpha latar disetel di sini, bukan lewat setWindowOpacity, supaya teks tetap tajam."""
+def build_style(opacity_pct: int, sisi_rel: str = "") -> str:
+    """Alpha latar disetel di sini, bukan lewat setWindowOpacity, supaya teks tetap tajam.
+
+    `sisi_rel` menyebut sisi yang ditempeli rel tab; sudut di sana disikukan
+    agar rapat tanpa celah, karena lengkungannya sudah ada di tab.
+    """
     bg = round(max(0, min(100, opacity_pct)) * 255 / 100)
     border = round(bg * 28 / 255)          # garis tepi ikut memudar bersama latar
     key = "#d4d4d8" if opacity_pct < 50 else "#a1a1aa"
+    kiri = "0px" if sisi_rel == "kiri" else "8px"
+    kanan = "0px" if sisi_rel == "kanan" else "8px"
     return f"""
 #root {{
     background: rgba(24, 24, 27, {bg});
     border: 1px solid rgba(255, 255, 255, {border});
-    border-radius: 8px;
+    border-top-left-radius: {kiri};
+    border-bottom-left-radius: {kiri};
+    border-top-right-radius: {kanan};
+    border-bottom-right-radius: {kanan};
 }}
 QLabel {{ color: #e4e4e7; }}
 QLabel#sep {{ color: rgba(255, 255, 255, 45); }}
@@ -170,9 +188,26 @@ class FloatingWidget(QWidget):
         except (TypeError, ValueError):
             self.opacity = DEFAULT_OPACITY
         self.opacity = max(0, min(100, self.opacity))
+        try:
+            self.autoclose = int(wcfg.get("panel_autoclose", DEFAULT_AUTOCLOSE))
+        except (TypeError, ValueError):
+            self.autoclose = DEFAULT_AUTOCLOSE
 
+        # panel dibuat saat pertama dipakai, lalu dipakai ulang agar status pin bertahan
+        self._profile_panel: ProfilePanel | None = None
+        self._secrets_panel: SecretsPanel | None = None
+        self._tab_aktif = -1            # -1 = tidak ada panel terbuka
+
+        # rel tab menempel di tepi widget, menggantikan tombol ☰ dan 🔑.
+        # berinduk ke widget supaya urutan tumpukannya ikut, bukan jendela lepas
+        self.rail = TabRail(self)
+        self.rail.set_opacity(self.opacity)
+        self.rail.set_tabs(list(TAB_NAMA))
+        self.rail.dipilih.connect(self._pilih_tab)
+
+        self._sisi_rel = ""         # sisi yang ditempeli rel; kosong saat horizontal
         self._apply_window_flags()
-        self.setStyleSheet(build_style(self.opacity))
+        self.setStyleSheet(build_style(self.opacity, self._sisi_rel))
 
         # riwayat disimpan di sini, bukan di komponen grafik,
         # supaya tidak hilang saat mode tampilan diganti
@@ -200,6 +235,8 @@ class FloatingWidget(QWidget):
 
         self._build()
         self._restore_position(wcfg)
+        self._sync_rail()
+        self.rail.show()
 
         # priming: panggilan pertama CPU dan jaringan selalu 0
         self.mon.cpu_percent()
@@ -269,11 +306,9 @@ class FloatingWidget(QWidget):
         return f
 
     def _make_buttons(self) -> None:
-        self.btn_profile = QLabel("☰")
-        self.btn_profile.setObjectName("btn")
-        self.btn_profile.setCursor(Qt.PointingHandCursor)
-        self.btn_profile.setToolTip("Daftar profil")
-
+        # ☰ dan 🔑 digantikan tab: di rel tepi kanan (vertikal), atau
+        # menyatu di dalam bilah itu sendiri (horizontal)
+        self._tab_bilah = []
         self.btn_close = QLabel("✕")
         self.btn_close.setObjectName("btn")
         self.btn_close.setCursor(Qt.PointingHandCursor)
@@ -308,8 +343,6 @@ class FloatingWidget(QWidget):
         lay = QHBoxLayout(self)
         lay.setContentsMargins(10, 5, 10, 5)
         lay.setSpacing(8)
-
-        lay.addWidget(self.btn_profile)
 
         first = True
         for key in METRIC_ORDER:
@@ -360,6 +393,16 @@ class FloatingWidget(QWidget):
 
         lay.addWidget(self.status)
         lay.addStretch(1)
+
+        # tab menyatu di dalam bilah, bukan rel terpisah yang mencuat ke samping
+        for i, nama in enumerate(TAB_NAMA):
+            b = TabButton(i, nama, TAB_COLORS[i % len(TAB_COLORS)], self)
+            b.tegak = False
+            b.setFixedWidth(TAB_W_H)
+            b.dipilih.connect(self._pilih_tab)
+            lay.addWidget(b)
+            self._tab_bilah.append(b)
+
         lay.addWidget(self.btn_close)
 
     def _build_vertical(self) -> None:
@@ -373,7 +416,6 @@ class FloatingWidget(QWidget):
         # baris tombol di atas
         head = QHBoxLayout()
         head.setContentsMargins(0, 0, 0, 0)
-        head.addWidget(self.btn_profile)
         head.addStretch(1)
         head.addWidget(self.btn_close)
         outer.addLayout(head)
@@ -586,10 +628,6 @@ class FloatingWidget(QWidget):
             self.close()
             return
 
-        if self.btn_profile.geometry().contains(pos):
-            self._show_profile_menu()
-            return
-
         if event.button() == Qt.LeftButton and not self.locked:
             self._drag_offset = event.globalPosition().toPoint() - self.pos()
 
@@ -599,6 +637,97 @@ class FloatingWidget(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:
         self._drag_offset = None
+
+    def _tata_rail(self) -> None:
+        """Rel dan panel yang terbuka selalu menempel pada posisi widget saat ini."""
+        rail = getattr(self, "rail", None)
+        if rail is None:
+            return
+
+        if self.orient == "vertical":
+            rail.tata(self, self._lebar_panel_aktif(), self._geser_rel())
+            rail.show()
+            self._pakai_gaya(rail.sisi)
+        else:
+            rail.hide()         # tabnya sudah ada di dalam bilah
+            self._pakai_gaya("")
+
+        for p in (self._profile_panel, self._secrets_panel):
+            if p is not None and p.isVisible():
+                p.pindah(self._kotak_panel(p))
+
+    def _pakai_gaya(self, sisi_rel: str) -> None:
+        """Pasang ulang gaya hanya kalau sisi rel berubah — setStyleSheet
+        memicu resize, jadi memanggilnya setiap kali akan berputar."""
+        if sisi_rel == self._sisi_rel:
+            return
+        self._sisi_rel = sisi_rel
+        self.setStyleSheet(build_style(self.opacity, sisi_rel))
+        self.style().unpolish(self)
+        self.style().polish(self)
+        self.update()
+
+    def _geser_rel(self) -> int:
+        """Sejauh apa rel maju: selebar laci kalau sedang terbuka."""
+        if self.orient != "vertical" or self._tab_aktif < 0:
+            return 0
+        panel = self._profile_panel if self._tab_aktif == 0 else self._secrets_panel
+        if panel is None or not panel.isVisible():
+            return 0
+        return panel.lebar_dasar
+
+    def _lebar_panel_aktif(self) -> int:
+        if self._tab_aktif == 0 and self._profile_panel is not None:
+            return self._profile_panel.lebar_dasar
+        if self._tab_aktif > 0 and self._secrets_panel is not None:
+            return self._secrets_panel.lebar_dasar
+        return 268      # perkiraan saat belum ada panel; dipakai untuk memilih sisi
+
+    def _kotak_panel(self, panel) -> tuple:
+        """(x, y, lebar, tinggi, sisi) tempat panel digambar untuk orientasi ini."""
+        if self.orient == "vertical":
+            lebar = panel.lebar_dasar
+            tinggi = max(self.height(), MIN_TINGGI)
+            if self.rail.pilih_sisi(self, lebar) == "kanan":
+                return self.x() + self.width(), self.y(), lebar, tinggi, "kanan"
+            return self.x() - lebar, self.y(), lebar, tinggi, "kiri"
+
+        layar = self.screen().availableGeometry()
+
+        lebar = int(self.width() * LEBAR_BILAH)
+        lebar = max(LEBAR_BILAH_MIN, min(lebar, LEBAR_BILAH_MAX))
+
+        # tinggi mengikuti isi, tidak dipaksa setinggi layar
+        tinggi = max(H_MIN_BILAH, min(panel.ukur(lebar), H_MAX_BILAH))
+
+        # ditengahkan terhadap bilah, lalu ditahan agar tidak keluar layar
+        x = self.x() + (self.width() - lebar) // 2
+        x = max(layar.left() + 4, min(x, layar.right() - lebar - 4))
+
+        # turun ke bawah bilah; naik ke atas kalau bawah layar tidak cukup
+        bawah = self.y() + self.height()
+        if bawah + tinggi <= layar.bottom():
+            return x, bawah, lebar, tinggi, "bawah"
+
+        atas = self.y() - tinggi
+        if atas >= layar.top():
+            return x, atas, lebar, tinggi, "atas"
+
+        # kedua arah mepet: pilih sisi yang lebih lapang dan potong tingginya
+        ruang_bawah = layar.bottom() - bawah
+        ruang_atas = self.y() - layar.top()
+        if ruang_bawah >= ruang_atas:
+            return x, bawah, lebar, max(ruang_bawah, 120), "bawah"
+        return x, layar.top(), lebar, max(ruang_atas, 120), "atas"
+
+    def moveEvent(self, event) -> None:
+        self._tata_rail()
+        super().moveEvent(event)
+
+    def resizeEvent(self, event) -> None:
+        # tinggi rel dan panel mengikuti tinggi widget
+        self._tata_rail()
+        super().resizeEvent(event)
 
     def contextMenuEvent(self, event) -> None:
         menu = QMenu(self)
@@ -681,6 +810,34 @@ class FloatingWidget(QWidget):
         edit_act.triggered.connect(self._open_editor)
         menu.addAction(edit_act)
 
+        laci_act = QAction("Editor laci…", menu)
+        laci_act.triggered.connect(self._open_secrets_editor)
+        menu.addAction(laci_act)
+
+        kunci_menu = menu.addMenu("Kunci laci")
+        pin_act = QAction(
+            "Ubah PIN…" if secrets.has_pin() else "Atur PIN…", kunci_menu
+        )
+        pin_act.triggered.connect(lambda: self._panel_laci().atur_pin())
+        kunci_menu.addAction(pin_act)
+
+        hapus_act = QAction("Hapus PIN…", kunci_menu)
+        hapus_act.setEnabled(secrets.has_pin())
+        hapus_act.triggered.connect(lambda: self._panel_laci().hapus_pin())
+        kunci_menu.addAction(hapus_act)
+
+
+        tutup_menu = menu.addMenu("Panel menutup sendiri")
+        tutup_group = QActionGroup(tutup_menu)
+        tutup_group.setExclusive(True)
+        for detik in AUTOCLOSE_LEVELS:
+            label = "Tidak otomatis" if detik == 0 else f"{detik} detik"
+            act = QAction(label, tutup_menu, checkable=True)
+            act.setChecked(self.autoclose == detik)
+            act.triggered.connect(lambda checked, d=detik: self._set_autoclose(d))
+            tutup_group.addAction(act)
+            tutup_menu.addAction(act)
+
         menu.addSeparator()
         quit_act = QAction("Keluar", menu)
         quit_act.triggered.connect(self.close)
@@ -688,44 +845,115 @@ class FloatingWidget(QWidget):
 
         menu.exec(event.globalPos())
 
-    def _show_profile_menu(self) -> None:
-        self.cfg = load_config()
-        profiles = self.cfg.get("profiles", [])
+    # ---------- panel ----------
 
-        menu = QMenu(self)
-        if not profiles:
-            act = QAction("(belum ada profil)", menu)
-            act.setEnabled(False)
-            menu.addAction(act)
+    def _panel_profil(self) -> ProfilePanel:
+        if self._profile_panel is None:
+            p = ProfilePanel(self)
+            p.run_requested.connect(self.runner.start)
+            p.close_requested.connect(self._close_profile)
+            p.status.connect(self._show_status)
+            p.tertutup.connect(self._panel_lepas)
+            p.tambah_diminta.connect(lambda: self._editor_profil(tambah=True))
+            p.atur_diminta.connect(lambda: self._editor_profil(tambah=False))
+            self._profile_panel = p
+        self._profile_panel.autoclose_s = self.autoclose
+        self._profile_panel.set_opacity(self.opacity)
+        self._profile_panel.set_on_top(self.on_top)
+        return self._profile_panel
+
+    def _panel_laci(self) -> SecretsPanel:
+        if self._secrets_panel is None:
+            p = SecretsPanel(self)
+            p.status.connect(self._show_status)
+            p.tertutup.connect(self._panel_lepas)
+            p.tambah_diminta.connect(lambda: self._open_secrets_editor(tambah=True))
+            p.atur_diminta.connect(lambda: self._open_secrets_editor(tambah=False))
+            p.clear_ms = CLIPBOARD_CLEAR_MS
+            self._secrets_panel = p
+        self._secrets_panel.autoclose_s = self.autoclose
+        self._secrets_panel.set_opacity(self.opacity)
+        self._secrets_panel.set_on_top(self.on_top)
+        return self._secrets_panel
+
+    def _tandai_tab(self, idx: int) -> None:
+        """Tab aktif ditandai di rel maupun di bilah — hanya satu yang tampak."""
+        self.rail.set_aktif(idx)
+        for b in self._tab_bilah:
+            b.set_aktif(b.idx == idx)
+
+    def _sync_rail(self) -> None:
+        self.rail.set_on_top(self.on_top)
+        self._tandai_tab(self._tab_aktif)
+        self._tata_rail()
+
+    def _sembunyikan_panel(self) -> None:
+        """Hanya satu panel terbuka sekali waktu, supaya tidak saling menimpa."""
+        for p in (self._profile_panel, self._secrets_panel):
+            if p is not None and p.isVisible():
+                p.tutup()
+
+    def _panel_lepas(self) -> None:
+        """Panel menutup sendiri (waktu habis atau tombol ✕) — tab ikut padam."""
+        if self._profile_panel is not None and self._profile_panel.isVisible():
+            return
+        if self._secrets_panel is not None and self._secrets_panel.isVisible():
+            return
+        self._tab_aktif = -1
+        self._tandai_tab(-1)
+        if self.orient == "vertical":
+            self.rail.tata(self, self._lebar_panel_aktif(), 0, animasi=True)
+
+    def _pilih_tab(self, idx: int) -> None:
+        if idx == self._tab_aktif:          # klik tab yang sama = tutup
+            self._sembunyikan_panel()
+            return
+
+        if idx == 0:
+            panel = self._panel_profil()
+            self.cfg = load_config()
+            panel.reload(self.cfg.get("profiles", []))
         else:
-            for p in profiles:
-                items = p.get("items", [])
-                act = QAction(f"{p.get('name', '?')}  ({len(items)} item)", menu)
-                # ikon item pertama dipakai sebagai penanda profil
-                if items:
-                    act.setIcon(icon_for(items[0], 24))
-                act.triggered.connect(lambda checked=False, prof=p: self.runner.start(prof))
-                menu.addAction(act)
+            panel = self._panel_laci()
+            if not panel.buka_kunci():
+                return
+            panel.muat()
 
-        # hanya profil yang jendelanya masih hidup dalam sesi ini yang bisa ditutup
-        aktif = tracker.tracked_profiles()
-        if aktif:
-            menu.addSeparator()
-            tutup = menu.addMenu("Tutup profil")
-            tutup.setEnabled(not self.closer.busy)
-            for nama, jumlah in aktif:
-                act = QAction(f"{nama}  ({jumlah} jendela)", tutup)
-                act.triggered.connect(lambda checked=False, n=nama: self._close_profile(n))
-                tutup.addAction(act)
+        # pindah antar-laci memakai panel yang sama; hanya panel lain yang ditutup,
+        # kalau tidak isinya berkedip tersembunyi lalu muncul lagi
+        for lain in (self._profile_panel, self._secrets_panel):
+            if lain is not None and lain is not panel and lain.isVisible():
+                lain.hide()
 
-        menu.exec(self.mapToGlobal(self.btn_profile.geometry().bottomLeft()))
+        self._tab_aktif = idx
+        self._tandai_tab(idx)
+        panel.tampilkan(self._kotak_panel(panel))
+        if self.orient == "vertical":
+            # rel ikut tertarik keluar, seperti gagang yang menempel di laci
+            self.rail.tata(self, panel.lebar_dasar, panel.lebar_dasar, animasi=True)
 
     def _close_profile(self, nama: str) -> None:
         if not self.closer.start(nama):
             self._show_status("sedang menutup profil lain…")
 
+    def _open_secrets_editor(self, tambah: bool = False) -> None:
+        dlg = SecretsEditor(self)
+        if self._secrets_panel is not None:
+            dlg.buka_di(self._secrets_panel.laci_aktif, tambah)
+        elif tambah:
+            QTimer.singleShot(0, dlg._add_item)
+
+        if dlg.exec() and self._secrets_panel is not None:
+            # nama laci bisa bertambah, berubah atau hilang — keping disusun ulang
+            self._secrets_panel.muat()
+
     def _rebuild(self) -> None:
+        # ganti orientasi berarti tempat panel berubah total — tutup dulu,
+        # lalu susun ulang tab di tempatnya yang baru
+        self._sembunyikan_panel()
+        self._tab_aktif = -1
         self._build()
+        self._sync_rail()
         self._refresh_slow()
         self._refresh_fast()
 
@@ -746,11 +974,18 @@ class FloatingWidget(QWidget):
 
     def _set_opacity(self, pct: int) -> None:
         self.opacity = pct
-        self.setStyleSheet(build_style(pct))
+        self.setStyleSheet(build_style(pct, self._sisi_rel))
         # stylesheet baru tidak otomatis diterapkan ke widget yang sudah dipoles
         self.style().unpolish(self)
         self.style().polish(self)
         self.update()
+
+        # rel dan panel memakai rumus alpha yang sama, jadi ikut berubah bersama
+        self.rail.set_opacity(pct)
+        for p in (self._profile_panel, self._secrets_panel):
+            if p is not None:
+                p.set_opacity(pct)
+
         self._save_widget_cfg()
 
     def _toggle_on_top(self, checked: bool) -> None:
@@ -759,6 +994,14 @@ class FloatingWidget(QWidget):
         self._apply_window_flags()
         self.move(pos)
         self.show()
+
+        # rel dan panel ikut, kalau tidak keduanya tertinggal mengambang di atas
+        self.rail.set_on_top(checked)
+        for p in (self._profile_panel, self._secrets_panel):
+            if p is not None:
+                p.set_on_top(checked)
+        self._tata_rail()
+
         self._save_widget_cfg()
 
     def _toggle_lock(self, checked: bool) -> None:
@@ -773,9 +1016,17 @@ class FloatingWidget(QWidget):
             QMessageBox.warning(self, "Gagal mengubah autostart", info)
 
     def _open_editor(self) -> None:
+        self._editor_profil(tambah=False)
+
+    def _editor_profil(self, tambah: bool) -> None:
         dlg = ProfileEditor(self)
+        if tambah:
+            # dijalankan setelah dialog tampil, memakai validasi nama milik editor
+            QTimer.singleShot(0, dlg._add_profile)
         dlg.exec()
         self.cfg = load_config()
+        if self._profile_panel is not None and self._profile_panel.isVisible():
+            self._profile_panel.reload(self.cfg.get("profiles", []))
 
     def _save_widget_cfg(self) -> None:
         self.cfg = load_config()
@@ -786,10 +1037,22 @@ class FloatingWidget(QWidget):
             "view": self.view,
             "orient": self.orient,
             "opacity": self.opacity,
+            "panel_autoclose": self.autoclose,
             "pos": [self.x(), self.y()],
         }
         save_config(self.cfg)
 
+    def _set_autoclose(self, detik: int) -> None:
+        self.autoclose = detik
+        for p in (self._profile_panel, self._secrets_panel):
+            if p is not None:
+                p.autoclose_s = detik
+        self._save_widget_cfg()
+
     def closeEvent(self, event) -> None:
+        for p in (self._profile_panel, self._secrets_panel):
+            if p is not None:
+                p.close()
+        self.rail.close()       # jendela terpisah: tidak ikut tertutup sendiri
         self._save_widget_cfg()
         super().closeEvent(event)

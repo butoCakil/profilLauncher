@@ -1,6 +1,9 @@
 import base64
 import ctypes
+import hashlib
+import hmac
 import json
+import os
 from ctypes import wintypes
 
 from .paths import data_dir
@@ -88,7 +91,90 @@ def save(data: dict) -> None:
 
 def reveal(item: dict) -> tuple[bool, str]:
     """Ambil nilai asli sebuah entri. (berhasil, nilai_atau_pesan_error)"""
+    sandi = item.get("value", "")
+    if not sandi:
+        return True, ""             # entri baru yang belum diisi, bukan kegagalan
     try:
-        return True, decrypt(item.get("value", ""))
+        return True, decrypt(sandi)
     except Exception as e:
         return False, f"gagal mendekripsi: {e}"
+
+
+# ---------- kunci tampilan ----------
+#
+# PIN ini HANYA mengunci antarmuka, bukan datanya. Nilainya tetap dibuka DPAPI
+# untuk akun Windows ini, jadi siapa pun yang bisa membaca secrets.json dan
+# menjalankan Python di akun yang sama tetap bisa membukanya. Gunanya menahan
+# orang yang menemukan laptop sedang menyala, bukan menahan serangan teknis.
+# PIN lupa? Hapus bagian "lock" di secrets.json, datanya tidak terpengaruh.
+
+PBKDF2_ROUNDS = 200_000
+
+
+def _hash_pin(pin: str, salt: bytes) -> str:
+    sidik = hashlib.pbkdf2_hmac("sha256", pin.encode("utf-8"), salt, PBKDF2_ROUNDS)
+    return base64.b64encode(sidik).decode("ascii")
+
+
+def _lock_info() -> dict:
+    info = load().get("lock")
+    return info if isinstance(info, dict) else {}
+
+
+def has_pin() -> bool:
+    info = _lock_info()
+    return bool(info.get("salt") and info.get("hash"))
+
+
+def lock_on() -> bool:
+    """True kalau laci dilindungi PIN."""
+    return bool(_lock_info().get("on")) and has_pin()
+
+
+def check_pin(pin: str) -> bool:
+    info = _lock_info()
+    try:
+        salt = base64.b64decode(info.get("salt", ""))
+    except Exception:
+        return False
+    simpan = info.get("hash", "")
+    if not salt or not simpan:
+        return False
+    # compare_digest: hindari kebocoran lewat lama waktu perbandingan
+    return hmac.compare_digest(_hash_pin(pin, salt), simpan)
+
+
+def set_pin(pin: str) -> None:
+    data = load()
+    salt = os.urandom(16)
+    data["lock"] = {
+        "salt": base64.b64encode(salt).decode("ascii"),
+        "hash": _hash_pin(pin, salt),
+        "on": True,
+    }
+    save(data)
+
+
+def clear_pin() -> None:
+    data = load()
+    data.pop("lock", None)
+    save(data)
+
+
+def bump_use(drawer_name: str, title: str) -> None:
+    """Catat pemakaian entri, agar yang sering dipakai naik ke atas di panel.
+
+    Hanya hitungan, bukan isi — jadi tidak perlu dienkripsi.
+    """
+    data = load()
+    for d in data.get("drawers", []):
+        if d.get("name") != drawer_name:
+            continue
+        for it in d.get("items", []):
+            if it.get("title") == title:
+                it["uses"] = int(it.get("uses", 0)) + 1
+                try:
+                    save(data)
+                except OSError:
+                    pass        # gagal mencatat bukan alasan menggagalkan salinan
+                return
